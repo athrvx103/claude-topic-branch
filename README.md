@@ -152,6 +152,42 @@ own topic. These are modeled estimates, not measured benchmarks.
 - **Beyond cost:** each branch sees only its own topic, which avoids
   cross-topic context pollution and keeps answers focused.
 
+### In a coding session (VS Code or the desktop app)
+
+A Claude Code session re-reads its whole conversation every turn. A side question
+asked in a long coding chat is answered with that whole history attached, and
+then rides along on every later coding turn. Branched, it starts from a fresh
+session instead.
+
+**Assumptions:** Claude Opus 5.5 at $4 per million input tokens, cache reads at
+$0.20; a fresh Claude Code session starts at ~20K tokens (system prompt and
+tools); each side topic stays in its own branch. Modeled estimates, not measured
+benchmarks.
+
+- **One side topic:** the coding chat is at 80K tokens; the side topic takes 3
+  turns of ~2K tokens; 40 coding turns follow it.
+- **Heavy day:** the coding chat is at 150K tokens; 8 side topics of 5 turns of
+  ~3K tokens; 60 coding turns follow each.
+
+| Scenario | Input tokens (kept in the chat) | Input tokens (branched) | Tokens saved | Saved, cache warm | Saved, cache cold |
+|---|---|---|---|---|---|
+| One side topic | 486K | 66K | **420K (86%)** | $0.08 | $1.68 |
+| Typical day (5 side topics) | 2.43M | 330K | **2.1M (86%)** | $0.42 | $8.40 |
+| Typical week (5 days) | 12.15M | 1.65M | **10.5M (86%)** | $2.10 | $42.00 |
+| Heavy day (8 large side topics) | 13.44M | 1.04M | **12.4M (92%)** | $2.48 | $49.60 |
+
+- **Cache cold** is the upper bound: every re-read billed at the full input price,
+  as after a pause long enough for the cache to expire. **Cache warm** is the
+  lower bound: working without pauses, re-reads billed at the cached price. Real
+  sessions land in between.
+- **A short side topic barely pays when the cache is warm:** a new session's first
+  cache write (~20K tokens, about $0.10) can cancel its saving. Branching pays most
+  for side topics that run several turns, or that come up in a long chat.
+- **On a subscription** (Pro, Max, Team or Enterprise seats) nothing is billed per
+  token: the same token savings make usage limits last longer instead.
+- **Fewer compactions:** the coding chat stays ~6K–15K tokens smaller per side
+  topic, so it reaches auto-compaction later and loses less detail.
+
 ## Limitations
 
 - Earlier messages in a session can't be removed, so branching only helps from the
