@@ -117,6 +117,57 @@ ui.render ──► branch-map pane + action row above the prompt box
 - **State:** typed session state (`types/index.d.ts`) for the UI, plus a
   per-session store key per tree, which other sessions poll and merge.
 
+### Inside `hooks/register.tsx`
+
+`hooks/hooks.json` loads one module, `hooks/register.tsx`. Its "hooks" are
+handlers for Claude Code plugin events, not React hooks: there is no `useState`
+or `useEffect`. JSX is used only to draw the plugin's UI.
+
+**State.** `atom`s hold what the plugin keeps between events: the tree id, this
+session's branches, branches stored by other sessions, the active branch, a
+question waiting for the user's choice, search text and results, and a status line.
+
+**Classifier.** `classify()` sends the message, the current topic and the other
+branches to Haiku and gets back `same`, `drift`, `new` or `existing`.
+
+**Event handlers:**
+
+| Event | What it does |
+| --- | --- |
+| `session.start` | Registers `/branches`, creates a tree id, syncs with other sessions every 4 seconds, opens the pane |
+| `prompt.submit` | Routes each message (below) |
+| `session.receive` | Remembers every message from another session, so it is never routed again |
+| `session.send`, `tool.call` | Stops Claude from messaging other branches itself, so a question cannot bounce between sessions |
+| `turn.complete` | Saves Claude's answer on the active branch's last question |
+| `ui.render` `AbovePrompt` | Draws the "New topic: … Branch to new session / Keep here / Dismiss" bar |
+| `ui.render` `Pane` | Draws the branch tree (`○ topic · N Q · where`) and the search box |
+
+**How `prompt.submit` routes a message:**
+
+1. Cuts text the system inlined, such as `<system-reminder>` blocks. A message
+   that is only such a notice passes through unrouted.
+2. The first message of a branch session carries the `[topic-branches tree=… branch=…]`
+   marker: the session joins that tree and the question becomes its root branch.
+3. The first message of an ordinary chat becomes the root topic.
+4. Anything else goes to the classifier:
+   - `same`: recorded on the current branch and answered here.
+   - `new` or `existing`: a fresh session is started (desktop app), or the
+     question is forwarded to the session that already holds the topic.
+   - `drift`: held, and the user is asked what to do.
+5. In VS Code, which has no session tools, Claude's question dialog offers
+   *New session / Always for this chat / Keep here*. A new session opens as a
+   new Claude tab through `vscode://anthropic.claude-code/open?prompt=…`.
+6. Returning `{ drop: "…" }` keeps Claude from answering in this chat and shows
+   that text instead; `next(e)` lets the message through as usual.
+
+**Loop guards.** Sessions message each other, and each message arrives as a new
+prompt. For 10 minutes the plugin remembers what it routed and what it received,
+and routes neither again.
+
+**JSX.** Only the two `ui.render` handlers use it. They build the bar and the
+pane from `Box`, `Text`, `Button` and `Input`, taken from `$.ui.resolve(e)`.
+Each handler returns the UI for one render; none is a React component with hooks.
+
 ## Cost
 
 The plugin is free (MIT). Each prompt makes one small Haiku call, billed to your
