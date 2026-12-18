@@ -26,12 +26,15 @@ const branchTitle = (topic: string) => clip(`Branch: ${topic}`, 59)
 
 const USER_ORIGINS = new Set(['composer', 'sdk', 'bridge'])
 
-// The desktop inlines its notices into prompt text ("Linked sessions…", "The session you
-// started … finished a turn. It reported …"), plain or escaped as <\~system-reminder>, and
-// ends a branch's first prompt with a shared-notes line. None of it is the user's words.
-// Plain pairs first, so an escaped pair quoted inside a notice goes with it.
-const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>/g
-const ESCAPED_REMINDERS = /<\\~system-reminder>[\s\S]*?<\\~\/system-reminder>/g
+// The desktop and the engine inline their own messages into prompt text, each in a
+// hyphenated tag (<system-reminder>, <side-sessions-event>, <task-notification>, …),
+// plain or escaped as <\~name>, and end a branch's first prompt with a shared-notes
+// line. None of it is the user's words, so all of it is cut before routing.
+// Plain pairs first, so an escaped pair quoted inside a plain one goes with it.
+const REMINDERS = /<([a-z]+(?:-[a-z]+)+)(?:\s[^>]*)?>[\s\S]*?<\/\1>/g
+const ESCAPED_REMINDERS = /<\\~([a-z]+(?:-[a-z]+)+)>[\s\S]*?<\\~\/\1>/g
+// A tag left over after the cut means the text could not be cleaned: never route it.
+const LEFTOVER_TAG = /<(?:\\~)?\/?[a-z]+(?:-[a-z]+)+[\s>]/
 const NOTES_TRAILER = /\n\s*Shared notes folder for this group of sessions[\s\S]*$/
 const typedText = (s: string) =>
   s.replace(REMINDERS, '').replace(ESCAPED_REMINDERS, '').replace(NOTES_TRAILER, '').trim()
@@ -168,7 +171,7 @@ function seen(s: string, at: number) {
   return !!key && recent.some(r => at - r.at < LOOP_MS && (r.key.includes(key) || key.includes(r.key)))
 }
 // Text of a delivery from another session or of a desktop notice, never the user's own words.
-const RELAYED = /you started \(local_|finished a turn|another claude session|sendmessage|\[topic-branches forward=/i
+const RELAYED = /you started \(local_|sessions you started|finished a turn|another claude session|sendmessage|\[topic-branches forward=/i
 
 async function ownKey($: $T) {
   return `tb:${(await read($, treeId)) ?? 'none'}:${await $.session.id()}`
@@ -390,7 +393,7 @@ export const register: Register = (on, options) => {
       const id = e.text.match(FORWARD_ID)?.[1]
       const into = own.find(b => b.id === id && b.where === 'here') ?? active
       if (into && !e.turnId) {
-        const q = e.text.slice(fwd).split('\n\n').slice(1).join('\n\n').replace(/<(?:\\~)?\/system-reminder>[\s\S]*$/, '').trim()
+        const q = e.text.slice(fwd).split('\n\n').slice(1).join('\n\n').replace(/<(?:\\~)?\/[a-z]+(?:-[a-z]+)+>[\s\S]*$/, '').trim()
         await update($, activeId, () => into.id)
         await addTurn($, into.id, clip(q || e.text, 2000))
       }
@@ -401,7 +404,7 @@ export const register: Register = (on, options) => {
     // is only a notice (e.g. "your branch finished a turn"), or one whose notice
     // could not be cut cleanly, is never routed.
     const text = typedText(e.text)
-    if (!text || text.includes('system-reminder>')) return next(e)
+    if (!text || LEFTOVER_TAG.test(text)) return next(e)
     // A delivery or notice, or text this session already routed: answer, never route again.
     const now = await $.clock.now()
     if (RELAYED.test(text) || seen(text, now)) return next(e)
