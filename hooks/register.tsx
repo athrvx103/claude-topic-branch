@@ -151,6 +151,25 @@ Rules:
 // 'ask' holds the prompt and offers the choice for both.
 let mode: 'auto' | 'ask' = 'auto'
 
+// Loop guards. A message one session sends comes back into another as a prompt:
+// remember what arrived from other sessions and what this one routed, and never
+// route either again, so no message can bounce between branches.
+const LOOP_MS = 10 * 60 * 1000
+const recent: { key: string; at: number }[] = []
+const loopKey = (s: string) => typedText(s).replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 300)
+function remember(s: string, at: number) {
+  const key = loopKey(s)
+  if (!key) return
+  recent.push({ key, at })
+  while (recent.length > 50 || (recent[0] && at - recent[0].at > LOOP_MS)) recent.shift()
+}
+function seen(s: string, at: number) {
+  const key = loopKey(s)
+  return !!key && recent.some(r => at - r.at < LOOP_MS && (r.key.includes(key) || key.includes(r.key)))
+}
+// Text of a delivery from another session or of a desktop notice, never the user's own words.
+const RELAYED = /you started \(local_|finished a turn|another claude session|sendmessage|\[topic-branches forward=/i
+
 async function ownKey($: $T) {
   return `tb:${(await read($, treeId)) ?? 'none'}:${await $.session.id()}`
 }
@@ -383,6 +402,9 @@ export const register: Register = (on, options) => {
     // could not be cut cleanly, is never routed.
     const text = typedText(e.text)
     if (!text || text.includes('system-reminder>')) return next(e)
+    // A delivery or notice, or text this session already routed: answer, never route again.
+    const now = await $.clock.now()
+    if (RELAYED.test(text) || seen(text, now)) return next(e)
 
     // A branch session's first prompt carries the tree it belongs to. Only a first
     // prompt counts: a quoted answer or our own fallback prompt can echo a marker.
@@ -471,10 +493,12 @@ export const register: Register = (on, options) => {
     }
     if (target) {
       // Never start a second session for a topic that has one: if it is not reachable, ask.
+      remember(text, now)
       if (!(await sendTo($, target, text))) return ask()
       await addTurn($, target.id, clip(text, 2000))
       return movedTo(target.sessionId, `Sent to its branch “${target.topic}”, which already holds this topic.`)
     }
+    remember(text, now)
     const sessionId = await startBranch($, held)
     if (sessionId) {
       return movedTo(
@@ -488,6 +512,29 @@ export const register: Register = (on, options) => {
     $.ui.toast(`New topic “${held.topic}”: kept in this session (could not start a branch session)`)
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  // Every message from another session is remembered, so its text is never routed as a question.
+  on('session.receive', async ($, e, next) => {
+    remember(e.text, await $.clock.now())
+    return next(e)
+  })
+
+  // The model may not message the other sessions of this tree: each branch answers its own
+  // user, and a relay between them is how a question loops. The plugin's own sends pass.
+  on('session.send', async ($, e, next) => {
+    if (e.origin.kind !== 'model') return next(e)
+    const to = e.to.toLowerCase()
+    const all = await allBranches($)
+    const ids = all.flatMap(b => [b.sessionId, b.address]).filter((x): x is string => !!x).map(x => x.toLowerCase())
+    const names = all.map(b => slug(b.topic))
+    if (ids.some(id => to.includes(id)) || names.includes(to)) {
+      return {
+        isDelivered: false as const,
+        reason: 'topic-branches: branch sessions answer the user themselves; do not message other branches of this conversation.',
+      }
+    }
+    return next(e)
+  })
 
   on('turn.complete', async ($, e, next) => {
     const id = !e.agentId && e.answer ? await read($, activeId) : null
