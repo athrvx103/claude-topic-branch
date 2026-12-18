@@ -46,17 +46,17 @@ scroll.
 In a terminal Claude Code session:
 
 ```
-/plugin install topic-branches --marketplace <your-github-username>/topic-branches
+/plugin install topic-branches --marketplace athrvx103/claude-topic-branch
 ```
 
 From a shell:
 
 ```bash
-claude plugin install topic-branches --marketplace <your-github-username>/topic-branches
+claude plugin install topic-branches --marketplace athrvx103/claude-topic-branch
 ```
 
 In the Claude desktop app: click **+** next to the prompt box, then **Plugins**,
-then **Add marketplace** with `<your-github-username>/topic-branches`, then
+then **Add marketplace** with `athrvx103/claude-topic-branch`, then
 **Add plugin**.
 
 The branch-session features (starting sessions, split view, transcript search)
