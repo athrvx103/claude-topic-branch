@@ -366,6 +366,70 @@ async function continueExisting($: $T, p: Pending) {
   if (target.sessionId) await openSession($, target.sessionId)
 }
 
+// VS Code has none of the desktop's session tools (start_session, open_session_in).
+// There the plugin asks in Claude's own question dialog, and opens a new Claude tab
+// through the extension's link, vscode://anthropic.claude-code/open?prompt=…, which
+// starts a fresh session with the question typed in, for the user to send.
+
+/** True in a VS Code session: drawn there, and not in the desktop app, whose tools branch. */
+async function onVsCode($: $T) {
+  const surfaces = await $.session.surfaces()
+  return surfaces.includes('vscode') && !surfaces.includes('desktop')
+}
+
+const NEW_TAB = 'New session'
+const ALWAYS = 'Always for this chat'
+const KEEP = 'Keep here'
+const SEND = 'Send to that session'
+// Set when the user picks "Always for this chat": later new topics open without asking.
+let alwaysNewTab = false
+
+/** The new tab's prompt: the question, after the tree marker its first prompt reads. */
+function vsCodePrompt(p: Pending, tree: string, id: string) {
+  return (
+    `The conversation moved from "${p.fromTopic}" to "${p.topic}", so this question opened in a ` +
+    `new session with a clean context. [topic-branches tree=${tree} branch=${id}]\nTask:\n${p.text}`
+  )
+}
+
+/** Opens a new Claude tab with `prompt` typed in; true when the link was handed to the system. */
+async function openVsCodeTab($: $T, prompt: string) {
+  const uri = `vscode://anthropic.claude-code/open?prompt=${encodeURIComponent(prompt)}`
+  const { sysname } = await $.session.machine()
+  const argv =
+    sysname === 'Darwin'
+      ? ['open', uri]
+      : sysname === 'Windows_NT'
+        ? ['rundll32', 'url.dll,FileProtocolHandler', uri]
+        : ['xdg-open', uri]
+  const r = await $.process.run(argv, { timeoutMs: 10000 })
+  return r.exitCode === 0
+}
+
+/** Records the branch as held by the new tab and opens it; the record is undone if nothing opens. */
+async function vsCodeBranch($: $T, p: Pending) {
+  const tree = (await read($, treeId)) ?? uid()
+  const parent = await read($, activeId)
+  const id = uid()
+  const at = await $.clock.now()
+  await setBranches($, list => [
+    ...list,
+    {
+      id,
+      topic: p.topic,
+      keywords: p.keywords,
+      parentId: parent ?? undefined,
+      where: 'remote',
+      status: 'started',
+      createdAt: at,
+      turns: [{ prompt: p.text, answer: '', at }],
+    },
+  ])
+  const opened = await openVsCodeTab($, vsCodePrompt(p, tree, id)).catch(() => false)
+  if (!opened) await setBranches($, list => list.filter(b => b.id !== id))
+  return opened
+}
+
 async function searchTranscripts($: $T, q: string) {
   await update($, query, () => q)
   if (q.trim().length < 2) return update($, hits, () => [])
@@ -499,6 +563,44 @@ export const register: Register = (on, options) => {
       fromTopic: active.topic,
       existingId: target?.id,
       drift: (!target && v.decision === 'drift') || undefined,
+    }
+
+    // VS Code: ask once in Claude's dialog (unless "Always for this chat" was picked),
+    // then open a new tab, send to the branch's session, or answer here.
+    if (await onVsCode($)) {
+      const choice =
+        alwaysNewTab && !target
+          ? NEW_TAB
+          : await $.ui
+              .ask(
+                target
+                  ? `This continues the “${target.topic}” branch, held in another session. Send it there?`
+                  : `${held.drift ? 'Different' : 'New'} topic: “${held.topic}” (this chat is about “${active.topic}”). Open it in a new session with a clean context?`,
+                { header: 'Topic shift', options: target ? [SEND, KEEP] : [NEW_TAB, ALWAYS, KEEP] },
+              )
+              .catch(() => KEEP)
+      if (choice === SEND && target) {
+        if (await sendTo($, target, text)) {
+          remember(routed, text, now)
+          await addTurn($, target.id, clip(text, 2000))
+          return { drop: `Sent to its branch “${target.topic}”, which already holds this topic.` }
+        }
+        $.ui.toast('That session is not reachable now; answering here.')
+      }
+      if (choice === NEW_TAB || choice === ALWAYS) {
+        if (choice === ALWAYS) alwaysNewTab = true
+        if (await vsCodeBranch($, held)) {
+          remember(routed, text, now)
+          return {
+            drop: `New topic “${held.topic}” opened in a new Claude tab with a clean context. Review it there and press Enter to send.`,
+          }
+        }
+        $.ui.toast('Could not open a new Claude tab; answering here.')
+      }
+      // Keep here, a closed dialog, or nothing could open: answer in this chat under its own branch.
+      const b = await newHereBranch($, held.topic, held.keywords, active.id)
+      await addTurn($, b.id, clip(text, 2000))
+      return next(e)
     }
     const ask = async () => {
       await update($, pending, () => held)

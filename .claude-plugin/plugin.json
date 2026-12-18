@@ -1,6 +1,6 @@
 {
   "name": "topic-branches",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "Branches a new topic into its own session (and asks about a loosely related one) so contexts stay clean, and shows a searchable branch map beside the chat.",
   "author": {
     "name": "Atharva Deshmukh"

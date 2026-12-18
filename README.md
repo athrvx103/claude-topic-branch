@@ -72,6 +72,22 @@ The branch-session features (starting sessions, split view, transcript search)
 use the Claude desktop app's session tools, so they work fully in the desktop
 app's Code tab. In a plain terminal, detection and the branch map still work.
 
+### In VS Code
+
+VS Code has no desktop session tools, so there the plugin asks first. When a
+prompt shifts topic, Claude's question dialog offers:
+
+- **New session**: opens a new Claude tab with a clean context and your question
+  already typed in. Review it and press Enter to send.
+- **Always for this chat**: the same, without asking again in this chat.
+- **Keep here**: answers it in the current chat.
+
+A prompt that continues a branch held in another session asks **Send to that
+session** or **Keep here**. The new tab is opened through the extension's own
+`vscode://anthropic.claude-code/open` link, so it needs VS Code (not a fork with
+another link scheme) to handle `vscode://` links. The `mode` setting does not
+apply in VS Code: it always asks unless you pick **Always for this chat**.
+
 ## Settings
 
 | Option | Values | Default | What it does |
