@@ -1,0 +1,13 @@
+{
+  "name": "topic-branches",
+  "owner": {
+    "name": "Atharva Deshmukh"
+  },
+  "plugins": [
+    {
+      "name": "topic-branches",
+      "source": "./",
+      "description": "Spots a drastic topic shift, branches it into its own session so contexts stay clean, and shows a searchable branch map beside the chat."
+    }
+  ]
+}

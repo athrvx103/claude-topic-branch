@@ -1,0 +1,29 @@
+{
+  "name": "topic-branches",
+  "version": "0.2.0",
+  "description": "Spots a drastic topic shift, branches it into its own session so contexts stay clean, and shows a searchable branch map beside the chat.",
+  "author": {
+    "name": "Atharva Deshmukh"
+  },
+  "license": "MIT",
+  "keywords": [
+    "context",
+    "branching",
+    "conversation",
+    "topics",
+    "claude-code"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "mode": {
+      "type": "string",
+      "title": "Branching mode",
+      "description": "auto: branch new topics into their own session on its own. ask: hold the prompt and let you choose.",
+      "options": [
+        "auto",
+        "ask"
+      ],
+      "default": "auto"
+    }
+  }
+}
