@@ -7,6 +7,8 @@ export type Branch = {
   parentId?: string
   /** Desktop session id of the session that holds this branch, once known. */
   sessionId?: string
+  /** The holding session's own $.session.id(), for $.session.send when no desktop id is known. */
+  address?: string
   /** 'here': lives in this session. 'remote': another session holds it. */
   where: 'here' | 'remote'
   status: 'active' | 'starting' | 'started'

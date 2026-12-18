@@ -7,7 +7,7 @@
     {
       "name": "topic-branches",
       "source": "./",
-      "description": "Spots a drastic topic shift, branches it into its own session so contexts stay clean, and shows a searchable branch map beside the chat."
+      "description": "Branches a new topic into its own session (and asks about a loosely related one) so contexts stay clean, and shows a searchable branch map beside the chat."
     }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "name": "topic-branches",
-  "version": "0.3.0",
-  "description": "Spots a drastic topic shift, branches it into its own session so contexts stay clean, and shows a searchable branch map beside the chat.",
+  "version": "0.3.1",
+  "description": "Branches a new topic into its own session (and asks about a loosely related one) so contexts stay clean, and shows a searchable branch map beside the chat.",
   "author": {
     "name": "Atharva Deshmukh"
   },

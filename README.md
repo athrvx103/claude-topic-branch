@@ -64,6 +64,10 @@ In the Claude desktop app: click **+** next to the prompt box, then **Plugins**,
 then **Add marketplace** with `athrvx103/claude-topic-branch`, then
 **Add plugin**.
 
+Install it for this device (not only for one session or project), so every
+session the plugin starts also runs it: otherwise a branch session can't branch
+again or report back to the map.
+
 The branch-session features (starting sessions, split view, transcript search)
 use the Claude desktop app's session tools, so they work fully in the desktop
 app's Code tab. In a plain terminal, detection and the branch map still work.
