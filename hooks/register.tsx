@@ -155,23 +155,34 @@ Rules:
 let mode: 'auto' | 'ask' = 'auto'
 
 // Loop guards. A message one session sends comes back into another as a prompt:
-// remember what arrived from other sessions and what this one routed, and never
-// route either again, so no message can bounce between branches.
+// remember what this session routed and what arrived from other sessions, and
+// never route either again, so no message can bounce between branches.
 const LOOP_MS = 10 * 60 * 1000
-const recent: { key: string; at: number }[] = []
+type Seen = { key: string; at: number }
+const routed: Seen[] = []
+const received: Seen[] = []
 const loopKey = (s: string) => typedText(s).replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 300)
-function remember(s: string, at: number) {
+function remember(list: Seen[], s: string, at: number) {
   const key = loopKey(s)
   if (!key) return
-  recent.push({ key, at })
-  while (recent.length > 50 || (recent[0] && at - recent[0].at > LOOP_MS)) recent.shift()
+  list.push({ key, at })
+  while (list.length > 50 || (list[0] && at - list[0].at > LOOP_MS)) list.shift()
 }
+/**
+ * The same text this session routed, or a delivery it received (a long enough
+ * text inside one counts too). A hit refreshes its window, so a notice that
+ * keeps repeating stays recognised.
+ */
 function seen(s: string, at: number) {
   const key = loopKey(s)
-  return !!key && recent.some(r => at - r.at < LOOP_MS && (r.key.includes(key) || key.includes(r.key)))
+  const hit =
+    routed.find(r => at - r.at < LOOP_MS && r.key === key) ??
+    received.find(r => at - r.at < LOOP_MS && (r.key === key || (key.length >= 40 && r.key.includes(key))))
+  if (hit) hit.at = at
+  return !!key && !!hit
 }
-// Text of a delivery from another session or of a desktop notice, never the user's own words.
-const RELAYED = /you started \(local_|sessions you started|finished a turn|another claude session|sendmessage|\[topic-branches forward=/i
+// The desktop's own wording for a relayed message or notice, at the start of a prompt.
+const RELAYED = /^(?:the session ".*?" you started \(local_|none of the sessions you started|another claude session sent)|\[topic-branches forward=/i
 
 async function ownKey($: $T) {
   return `tb:${(await read($, treeId)) ?? 'none'}:${await $.session.id()}`
@@ -321,6 +332,17 @@ async function keepHere($: $T, p: Pending) {
   await $.prompt.submit({ text: p.text, asUser: true, consent: 'Keep here' })
 }
 
+/** Whether an address (or a text holding one) names another session of this topic tree. */
+async function inTree($: $T, to: string) {
+  await sync($).catch(() => undefined)
+  const all = await allBranches($)
+  const t = to.toLowerCase()
+  const ids = all.flatMap(b => [b.sessionId, b.address]).filter((x): x is string => !!x).map(x => x.toLowerCase())
+  // Names only of branches another session holds: start_session names those after their topic.
+  const names = all.filter(b => b.where === 'remote').map(b => slug(b.topic))
+  return ids.some(id => t.includes(id)) || names.includes(t)
+}
+
 /**
  * Forwards a question to the session that holds a branch: by its desktop id
  * (local_..., the SendMessage tool's own spelling) when known, else by the
@@ -379,7 +401,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (e.command || e.isMeta) return next(e)
+    if (e.command) return next(e)
     const own = await read($, branches)
     const activeKey = await read($, activeId)
     const active = own.find(b => b.id === activeKey)
@@ -399,15 +421,14 @@ export const register: Register = (on, options) => {
       }
       return next(e)
     }
+    // Desktop peer deliveries arrive as isMeta: past the forward check, they are not the user's.
+    if (e.isMeta) return next(e)
 
     // What the user typed, without the desktop's inlined notices. A prompt that
     // is only a notice (e.g. "your branch finished a turn"), or one whose notice
     // could not be cut cleanly, is never routed.
     const text = typedText(e.text)
     if (!text || LEFTOVER_TAG.test(text)) return next(e)
-    // A delivery or notice, or text this session already routed: answer, never route again.
-    const now = await $.clock.now()
-    if (RELAYED.test(text) || seen(text, now)) return next(e)
 
     // A branch session's first prompt carries the tree it belongs to. Only a first
     // prompt counts: a quoted answer or our own fallback prompt can echo a marker.
@@ -426,6 +447,9 @@ export const register: Register = (on, options) => {
     }
 
     if (!USER_ORIGINS.has(e.origin.kind)) return next(e)
+    // A delivery or notice, or text this session already routed: answer, never route again.
+    const now = await $.clock.now()
+    if (RELAYED.test(text) || seen(text, now)) return next(e)
     if ((await read($, pending))?.kind === 'moved') await clearPending($)
 
     // First message: it becomes the root branch.
@@ -496,14 +520,14 @@ export const register: Register = (on, options) => {
     }
     if (target) {
       // Never start a second session for a topic that has one: if it is not reachable, ask.
-      remember(text, now)
       if (!(await sendTo($, target, text))) return ask()
+      remember(routed, text, now)
       await addTurn($, target.id, clip(text, 2000))
       return movedTo(target.sessionId, `Sent to its branch “${target.topic}”, which already holds this topic.`)
     }
-    remember(text, now)
     const sessionId = await startBranch($, held)
     if (sessionId) {
+      remember(routed, text, now)
       return movedTo(
         sessionId,
         `New topic “${held.topic}”: branched into its own session so “${active.topic}” stays out of its context.`,
@@ -518,7 +542,7 @@ export const register: Register = (on, options) => {
 
   // Every message from another session is remembered, so its text is never routed as a question.
   on('session.receive', async ($, e, next) => {
-    remember(e.text, await $.clock.now())
+    remember(received, e.text, await $.clock.now())
     return next(e)
   })
 
@@ -526,17 +550,19 @@ export const register: Register = (on, options) => {
   // user, and a relay between them is how a question loops. The plugin's own sends pass.
   on('session.send', async ($, e, next) => {
     if (e.origin.kind !== 'model') return next(e)
-    const to = e.to.toLowerCase()
-    const all = await allBranches($)
-    const ids = all.flatMap(b => [b.sessionId, b.address]).filter((x): x is string => !!x).map(x => x.toLowerCase())
-    const names = all.map(b => slug(b.topic))
-    if (ids.some(id => to.includes(id)) || names.includes(to)) {
+    if (await inTree($, e.to)) {
       return {
         isDelivered: false as const,
         reason: 'topic-branches: branch sessions answer the user themselves; do not message other branches of this conversation.',
       }
     }
     return next(e)
+  })
+
+  // The desktop's own messaging tool goes around session.send: hold it to the same rule.
+  on('tool.call', async ($, e, next) => {
+    if (!/^mcp__ccd_session\w*__send/.test(e.tool) || !(await inTree($, JSON.stringify(e)))) return next(e)
+    return { deny: 'topic-branches: branch sessions answer the user themselves; do not message other branches of this conversation.' }
   })
 
   on('turn.complete', async ($, e, next) => {
