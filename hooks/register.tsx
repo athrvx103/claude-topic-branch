@@ -29,13 +29,18 @@ const USER_ORIGINS = new Set(['composer', 'sdk', 'bridge'])
 // The desktop inlines its notices into prompt text ("Linked sessions…", "The session you
 // started … finished a turn. It reported …"), plain or escaped as <\~system-reminder>, and
 // ends a branch's first prompt with a shared-notes line. None of it is the user's words.
-const REMINDERS = /<(?:\\~)?system-reminder>[\s\S]*?<(?:\\~)?\/system-reminder>/g
+// Plain pairs first, so an escaped pair quoted inside a notice goes with it.
+const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>/g
+const ESCAPED_REMINDERS = /<\\~system-reminder>[\s\S]*?<\\~\/system-reminder>/g
 const NOTES_TRAILER = /\n\s*Shared notes folder for this group of sessions[\s\S]*$/
-const typedText = (s: string) => s.replace(REMINDERS, '').replace(NOTES_TRAILER, '').trim()
+const typedText = (s: string) =>
+  s.replace(REMINDERS, '').replace(ESCAPED_REMINDERS, '').replace(NOTES_TRAILER, '').trim()
 
 // Heads a question this plugin forwards to the branch that holds its topic.
 const FORWARDED = 'The user asked this in another session of this topic tree; it belongs to this one.'
-const forward = (q: string) => `${FORWARDED} Answer it here for the user, and do not message the other session:\n\n${q}`
+const FORWARD_ID = /\[topic-branches forward=([\w-]+)\]/
+const forward = (id: string, q: string) =>
+  `${FORWARDED} [topic-branches forward=${id}] Answer it here for the user, and do not message the other session:\n\n${q}`
 
 /** Merge this session's branches with what other sessions of the tree stored. */
 function merged(own: readonly Branch[], others: readonly Branch[]): Branch[] {
@@ -152,7 +157,8 @@ async function ownKey($: $T) {
 
 async function persist($: $T) {
   if (!(await read($, treeId))) return
-  await $.store.set(await ownKey($), await read($, branches))
+  // Best effort: a store failure must not make the hook's fallback answer a prompt twice.
+  await $.store.set(await ownKey($), await read($, branches)).catch(() => undefined)
 }
 
 async function sync($: $T) {
@@ -301,7 +307,7 @@ async function keepHere($: $T, p: Pending) {
 function sendTo($: $T, b: Branch, text: string): Promise<boolean> {
   const to = b.sessionId ?? (b.address ? { sessionId: b.address } : undefined)
   if (!to) return Promise.resolve(false)
-  return $.session.send({ to, text: forward(text) }).then(r => r.isDelivered, () => false)
+  return $.session.send({ to, text: forward(b.id, text) }).then(r => r.isDelivered, () => false)
 }
 
 async function continueExisting($: $T, p: Pending) {
@@ -352,12 +358,31 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
-    // What the user typed, without the desktop's inlined notices. A prompt that
-    // is only a notice (e.g. "your branch finished a turn") is never routed.
-    const text = typedText(e.text)
-    if (!text) return next(e)
-
     const own = await read($, branches)
+    const activeKey = await read($, activeId)
+    const active = own.find(b => b.id === activeKey)
+
+    // A question another session of the tree forwarded here (read before notices are
+    // stripped, in case the desktop wraps the delivery as one): file it under the
+    // branch it was sent for, and answer it. Into a running turn it is not recorded,
+    // or turn.complete would pair the running answer with it.
+    const fwd = e.text.indexOf(FORWARDED)
+    if (fwd >= 0) {
+      const id = e.text.match(FORWARD_ID)?.[1]
+      const into = own.find(b => b.id === id && b.where === 'here') ?? active
+      if (into && !e.turnId) {
+        const q = e.text.slice(fwd).split('\n\n').slice(1).join('\n\n').replace(/<(?:\\~)?\/system-reminder>[\s\S]*$/, '').trim()
+        await update($, activeId, () => into.id)
+        await addTurn($, into.id, clip(q || e.text, 2000))
+      }
+      return next(e)
+    }
+
+    // What the user typed, without the desktop's inlined notices. A prompt that
+    // is only a notice (e.g. "your branch finished a turn"), or one whose notice
+    // could not be cut cleanly, is never routed.
+    const text = typedText(e.text)
+    if (!text || text.includes('system-reminder>')) return next(e)
 
     // A branch session's first prompt carries the tree it belongs to. Only a first
     // prompt counts: a quoted answer or our own fallback prompt can echo a marker.
@@ -367,19 +392,12 @@ export const register: Register = (on, options) => {
       // Our background precedes the question, which follows "Task:".
       const after = text.slice((marker.index ?? 0) + marker[0].length).replace(/^\s*Task:\s*/i, '').trim()
       const question = clip(after || text.replace(MARKER, '').trim(), 2000)
-      const id = await rootBranch($, question, 'Branch', marker[2])
+      // Until the classifier names it, use the topic the starting session gave it.
+      const given = text.match(/ to "([^"]+)", so this question/)?.[1]
+      const id = await rootBranch($, question, given ? clip(given, 48) : 'Branch', marker[2])
       const ran = await next(e)
       void nameBranch($, id, question).then(() => sync($)).catch(() => undefined)
       return ran
-    }
-
-    const activeKey = await read($, activeId)
-    const active = own.find(b => b.id === activeKey)
-
-    // A question another session of the tree forwarded here: record it, answer it.
-    if (text.includes(FORWARDED)) {
-      if (active) await addTurn($, active.id, clip(text.slice(text.indexOf(FORWARDED)).split('\n\n').slice(1).join('\n\n') || text, 2000))
-      return next(e)
     }
 
     if (!USER_ORIGINS.has(e.origin.kind)) return next(e)
@@ -404,18 +422,20 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    // A "new" topic named like an existing branch is that branch: never a second session for it.
-    const target =
-      v.decision === 'existing'
-        ? all.find(b => b.id === v.existingId)
-        : v.decision === 'new'
-          ? all.find(b => b.id !== active.id && b.topic.toLowerCase() === v.topic.toLowerCase())
-          : undefined
     // `where` is relative to the session that stored a branch, so "held here"
     // must come from this session's own list, never from the merged one.
-    const heldHere = target && own.some(b => b.id === target.id && b.where === 'here')
+    const isHere = (b: Branch) => own.some(x => x.id === b.id && x.where === 'here')
+    // A new or drifted topic named like an existing branch is that branch: never a
+    // second session for it. Prefer one held here, then one that can be reached.
+    const named = all
+      .filter(b => b.id !== active.id && b.topic.toLowerCase() === v.topic.toLowerCase())
+      .sort((a, b) => Number(isHere(b)) - Number(isHere(a)) || Number(!!(b.sessionId ?? b.address)) - Number(!!(a.sessionId ?? a.address)))[0]
+    const target = v.decision === 'existing' ? all.find(b => b.id === v.existingId) : named
+    const heldHere = target && isHere(target)
     // Nowhere to send it (an older branch with no address): answer here, under that topic.
-    if ((v.decision === 'existing' && !target) || heldHere || (target && !target.sessionId && !target.address)) {
+    // One still starting is asked about below instead of copied.
+    const unreachable = target && !target.sessionId && !target.address && target.status !== 'starting'
+    if ((v.decision === 'existing' && !target) || heldHere || unreachable) {
       if (heldHere) await update($, activeId, () => target.id)
       const b = target && !heldHere ? await newHereBranch($, target.topic, target.keywords, active.id) : undefined
       await addTurn($, b?.id ?? target?.id ?? active.id, clip(text, 2000))
@@ -429,7 +449,7 @@ export const register: Register = (on, options) => {
       keywords: v.keywords,
       fromTopic: active.topic,
       existingId: target?.id,
-      drift: v.decision === 'drift' || undefined,
+      drift: (!target && v.decision === 'drift') || undefined,
     }
     const ask = async () => {
       await update($, pending, () => held)
@@ -496,7 +516,6 @@ export const register: Register = (on, options) => {
             <Text dimColor> · “{clip(p.text, 50)}”</Text>
           </Text>
           {sid ? <Button key="open" label="Open branch" onPress={() => openSession($, sid)} /> : null}
-          <Button key="undo" label="Ask here instead" onPress={() => keepHere($, p)} />
           <Button key="ok" label="OK" onPress={() => clearPending($)} />
         </Box>
       )

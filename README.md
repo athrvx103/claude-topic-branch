@@ -29,7 +29,7 @@ scroll.
   different), or an **existing** branch.
 - **Automatic branching** (default). A completely new topic starts a fresh
   session holding only your question, which opens in split view. A row above
-  the prompt box offers **Open branch** and **Ask here instead** (undo). A drift
+  the prompt box offers **Open branch**. A drift
   is not branched on its own: you are asked first.
 - **Ask mode.** Holds every shifted prompt and lets you choose: **Branch to new
   session**, **Keep here**, or **Dismiss**.
