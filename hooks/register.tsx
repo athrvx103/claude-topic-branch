@@ -60,8 +60,10 @@ function resultText(r: { content: readonly unknown[] }): string {
     .join('\n')
 }
 
+const DECISIONS = ['same', 'drift', 'new', 'existing'] as const
+
 type Verdict = {
-  decision: 'same' | 'new' | 'existing'
+  decision: (typeof DECISIONS)[number]
   topic: string
   keywords: string[]
   existingId?: string
@@ -77,7 +79,7 @@ async function classify($: $T, text: string, current: Branch | undefined, all: r
     .map(t => `- ${clip(t.prompt, 200)}`)
     .join('\n')
   const prompt = `You route chat messages into topic branches. Reply with JSON only:
-{"decision":"same"|"new"|"existing","topic":"2-5 word topic label","keywords":["3-6 short keywords"],"existingId":"id or empty"}
+{"decision":"same"|"drift"|"new"|"existing","topic":"2-5 word topic label","keywords":["3-6 short keywords"],"existingId":"id or empty"}
 
 Current branch topic: ${current ? `"${current.topic}" (${current.keywords.join(', ')})` : '(none yet)'}
 Recent messages in it:
@@ -90,9 +92,10 @@ New message:
 """${clip(text, 2000)}"""
 
 Rules:
-- "same": follow-ups, clarifications, examples, "why?", "go on", fixes, closely related subtopics, or applying the current topic. When unsure, choose "same".
-- "new": a DRASTIC shift to a clearly different subject whose answer would not benefit from the current branch's history (e.g. RAG pipelines -> transformer attention internals; Python packaging -> SQL tuning).
-- "existing": the message clearly continues one of the Other branches; set existingId to its id.
+- "same": follow-ups, clarifications, examples, "why?", "go on", fixes, or applying the current topic. If it reads as a follow-up to the recent messages, choose "same".
+- "drift": a noticeably different subject that is only loosely related to the current topic, a tangent whose answer needs little of the current history (e.g. RAG pipelines -> vector database pricing; Python packaging -> Python web frameworks).
+- "new": a completely different subject with no real link to the current topic (e.g. RAG pipelines -> rarest Pokemon cards; Python packaging -> company leave policy).
+- "existing": the message clearly continues one of the Other branches (not the current one); set existingId to its id.
 - topic/keywords describe the NEW message's subject (for "same", refine the current topic only if helpful).`
   const r = await $.model.complete({
     model: 'haiku',
@@ -103,7 +106,7 @@ Rules:
       type: 'object',
       additionalProperties: false,
       properties: {
-        decision: { type: 'string', enum: ['same', 'new', 'existing'] },
+        decision: { type: 'string', enum: [...DECISIONS] },
         topic: { type: 'string' },
         keywords: { type: 'array', items: { type: 'string' } },
         existingId: { type: 'string' },
@@ -115,7 +118,7 @@ Rules:
   try {
     const m = r.text.match(/\{[\s\S]*\}/)
     const v = JSON.parse(m ? m[0] : r.text) as Verdict
-    if (!['same', 'new', 'existing'].includes(v.decision)) return null
+    if (!DECISIONS.includes(v.decision)) return null
     return {
       decision: v.decision,
       topic: clip(String(v.topic || 'Untitled'), 48),
@@ -127,7 +130,8 @@ Rules:
   }
 }
 
-// 'auto' branches on its own; 'ask' holds the prompt and offers the choice.
+// 'auto' branches a completely new topic on its own and asks about a drift;
+// 'ask' holds the prompt and offers the choice for both.
 let mode: 'auto' | 'ask' = 'auto'
 
 async function ownKey($: $T) {
@@ -270,6 +274,14 @@ async function keepHere($: $T, p: Pending) {
   await $.prompt.submit({ text: p.text, asUser: true, consent: 'Keep here' })
 }
 
+/**
+ * Sends to a branch's session by its desktop id (local_...), the SendMessage
+ * tool's own spelling; `{ sessionId }` would want the transcript id instead.
+ * True only when delivered: send resolves { isDelivered: false } for a closed one.
+ */
+const sendTo = ($: $T, sessionId: string, text: string) =>
+  $.session.send({ to: sessionId, text }).then(r => r.isDelivered, () => false)
+
 async function continueExisting($: $T, p: Pending) {
   await clearPending($)
   const target = (await allBranches($)).find(b => b.id === p.existingId)
@@ -277,13 +289,12 @@ async function continueExisting($: $T, p: Pending) {
     $.ui.toast('That branch has no session to send to; asking here.')
     return keepHere($, p)
   }
-  await addTurn($, target.id, p.text).catch(() => undefined)
-  try {
-    const r = await $.session.send({ to: { sessionId: target.sessionId }, text: p.text })
-    $.ui.toast(r.isDelivered ? `Sent to branch “${target.topic}”` : `Could not send to that branch session: ${r.reason}`)
-  } catch {
-    $.ui.toast('Could not send to that branch session.')
+  if (!(await sendTo($, target.sessionId, p.text))) {
+    $.ui.toast('That branch session is not reachable now; asking here.')
+    return keepHere($, p)
   }
+  await addTurn($, target.id, p.text).catch(() => undefined)
+  $.ui.toast(`Sent to branch “${target.topic}”`)
   await openSession($, target.sessionId)
 }
 
@@ -332,7 +343,9 @@ export const register: Register = (on, options) => {
     if (marker) {
       await update($, treeId, () => marker[1])
       const ran = await next(e)
-      const question = text.replace(MARKER, '').trim()
+      // The desktop prepends its notes and our background; the question follows "Task:".
+      const after = text.slice((marker.index ?? 0) + marker[0].length).replace(/^\s*Task:\s*/i, '').trim()
+      const question = after || text.replace(MARKER, '').trim()
       void rootBranch($, question, 'Branch', marker[2])
         .then(() => sync($))
         .catch(() => undefined)
@@ -364,7 +377,9 @@ export const register: Register = (on, options) => {
     }
 
     const target = v.decision === 'existing' ? all.find(b => b.id === v.existingId) : undefined
-    if (v.decision === 'existing' && (!target || target.where === 'here')) {
+    // `where` is relative to the session that stored a branch, so "held here"
+    // must come from this session's own list, never from the merged one.
+    if (v.decision === 'existing' && (!target || own.some(b => b.id === target.id && b.where === 'here'))) {
       // Back to a topic this session already holds: its context is here anyway.
       if (target) await update($, activeId, () => target.id)
       await addTurn($, target?.id ?? active.id, clip(text, 2000))
@@ -378,26 +393,29 @@ export const register: Register = (on, options) => {
       keywords: v.keywords,
       fromTopic: active.topic,
       existingId: target?.id,
+      drift: v.decision === 'drift' || undefined,
     }
-
-    if (mode === 'ask') {
+    const ask = async () => {
       await update($, pending, () => held)
       void openPane($)
       return {
         drop: target
           ? `This continues the “${target.topic}” branch. Choose above the prompt box: continue there, or keep it here.`
-          : `New topic: “${v.topic}” (was “${active.topic}”). Choose above the prompt box: branch it into its own session, or keep it here.`,
+          : `${held.drift ? 'Different topic' : 'New topic'}: “${v.topic}” (was “${active.topic}”). Choose above the prompt box: branch it into its own session, or keep it here.`,
       }
     }
 
-    // Auto: move the prompt to the session that holds (or now starts) its topic.
+    // Auto branches only a completely new topic or a reachable earlier branch; a drift is asked.
+    if (mode === 'ask' || held.drift) return ask()
+
     const movedTo = async (sessionId: string, drop: string) => {
       await update($, pending, () => ({ ...held, kind: 'moved' as const, existingId: sessionId }))
       void openSession($, sessionId)
       return { drop }
     }
-    // send resolves { isDelivered: false } rather than throwing; if so, start a fresh branch below.
-    if (target?.sessionId && (await $.session.send({ to: { sessionId: target.sessionId }, text })).isDelivered) {
+    if (target) {
+      // Never start a second session for a topic that has one: if it is not reachable, ask.
+      if (!target.sessionId || !(await sendTo($, target.sessionId, text))) return ask()
       await addTurn($, target.id, clip(text, 2000))
       return movedTo(target.sessionId, `Sent to its branch “${target.topic}”, which already holds this topic.`)
     }
@@ -450,7 +468,7 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Text>
-          {p.kind === 'new' ? 'New topic: ' : 'Belongs to branch: '}
+          {p.kind === 'existing' ? 'Belongs to branch: ' : p.drift ? 'Different topic: ' : 'New topic: '}
           <Text bold>{p.topic}</Text>
           <Text dimColor> (was {p.fromTopic}) · “{clip(p.text, 60)}”</Text>
         </Text>
@@ -469,7 +487,10 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text, Input } = $.ui.resolve(e)
-    const all = await allBranches($)
+    const own = await read($, branches)
+    const all = merged(own, await read($, remote))
+    // Held by this session, judged from its own list: merged `where` is the storer's view.
+    const here = new Set(own.filter(b => b.where === 'here').map(b => b.id))
     const active = await read($, activeId)
     const typed = await read($, query)
     const q = typed.trim().toLowerCase()
@@ -490,10 +511,10 @@ export const register: Register = (on, options) => {
     const rows: unknown[] = []
     const walk = (pid: string | undefined, depth: number) => {
       for (const b of children(pid)) {
-        const isActive = b.id === active && b.where === 'here'
+        const isActive = b.id === active && here.has(b.id)
         if (matches(b)) {
           const pad = depth ? `${'   '.repeat(depth - 1)}└─ ` : ''
-          const where = b.where === 'here' ? 'this session' : b.status === 'starting' ? 'starting…' : 'own session'
+          const where = here.has(b.id) ? 'this session' : b.status === 'starting' ? 'starting…' : 'own session'
           rows.push(
             <Box key={`row-${b.id}`} flexDirection="row">
               <Text dimColor>{pad}</Text>

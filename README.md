@@ -24,15 +24,20 @@ scroll.
 
 - **Topic-shift detection.** Each prompt is classified by a small, fast model
   (Haiku) against the current branch's topic, keywords and recent questions.
-  Follow-ups, clarifications and related subtopics stay put. Only a drastic shift
-  counts as a new topic, and when unsure it stays put.
-- **Automatic branching** (default). A new topic starts a fresh session holding
-  only your question, which opens in split view. A row above the prompt box
-  offers **Open branch** and **Ask here instead** (undo).
-- **Ask mode.** Holds the prompt and lets you choose: **Branch to new session**,
-  **Keep here**, or **Dismiss**.
+  Each prompt is one of: the **same** topic (follow-ups, clarifications), a
+  **drift** (a loosely related tangent), a **new** topic (completely
+  different), or an **existing** branch.
+- **Automatic branching** (default). A completely new topic starts a fresh
+  session holding only your question, which opens in split view. A row above
+  the prompt box offers **Open branch** and **Ask here instead** (undo). A drift
+  is not branched on its own: you are asked first.
+- **Ask mode.** Holds every shifted prompt and lets you choose: **Branch to new
+  session**, **Keep here**, or **Dismiss**.
 - **Back to an earlier topic.** A question that matches an existing branch is
-  routed to that branch's session instead of starting a new one.
+  sent to that branch's session instead of starting a new one. If that session
+  can't be reached, you're asked rather than given a duplicate branch.
+- **Branch inside a branch.** Topic shifts are detected in branch sessions too,
+  so a branch can start branches of its own.
 - **Branch map pane** (`/branches`). A tree of topics with the active branch
   highlighted, each with its questions and answer snippets. Click a branch to
   open its session.
@@ -67,7 +72,7 @@ app's Code tab. In a plain terminal, detection and the branch map still work.
 
 | Option | Values | Default | What it does |
 | --- | --- | --- | --- |
-| `mode` | `auto`, `ask` | `auto` | Branch new topics on its own, or ask first. |
+| `mode` | `auto`, `ask` | `auto` | `auto`: branch completely new topics on its own and ask about loosely related ones. `ask`: ask about every shift. |
 
 ## How it works
 
@@ -75,8 +80,9 @@ app's Code tab. In a plain terminal, detection and the branch map still work.
 prompt ──► prompt.submit hook ──► Haiku classifier ──► same / new / existing
                                                         │
              same ──► record turn in active branch ──► answer here
+             drift ──► hold the prompt, ask: branch or keep here
              new  ──► start fresh session (question only) ──► open in split view
-             existing ──► send to that branch's session
+             existing ──► send to that branch's session (ask if unreachable)
 turn.complete ──► store answer snippet for the branch index
 ui.render ──► branch-map pane + action row above the prompt box
 ```
@@ -84,7 +90,7 @@ ui.render ──► branch-map pane + action row above the prompt box
 - **Hooks module:** `hooks/register.tsx` (TypeScript + JSX), on the Claude Code
   plugin hooks API.
 - **Classification:** `$.model.complete` with a JSON schema for structured output,
-  a bias toward "same", a 10-second timeout, and fail-open behavior (any error
+  four outcomes (same, drift, new, existing), a 10-second timeout, and fail-open behavior (any error
   lets the prompt through unchanged).
 - **Isolation:** a mod cannot remove messages a thread has already sent, so real
   isolation comes from separate sessions started with an empty context.

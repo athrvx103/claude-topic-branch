@@ -21,6 +21,8 @@ export type Pending = {
   keywords: string[]
   fromTopic: string
   existingId?: string
+  /** A loosely related shift: asked about even in auto mode. */
+  drift?: true
 }
 
 export type Hit = { sessionId: string; snippet: string }
