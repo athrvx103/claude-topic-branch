@@ -97,6 +97,35 @@ The plugin is free (MIT). Each prompt makes one small Haiku call, billed to your
 own Claude usage like any model call. Isolated branches often send *fewer* tokens
 than one long mixed-topic thread.
 
+## Estimated token savings
+
+In a plain chat API, every request re-sends the whole conversation, so input
+tokens grow roughly with the square of the number of turns. Splitting a
+conversation into T topic branches cuts the history part to about 1/T.
+
+**Model assumptions:** Claude Opus 5.5 at $4 / $20 per million input / output
+tokens, cache reads at $0.20, cache writes at 1.25× input; a 2,000-token system
+prompt; ~100 tokens per question and ~700 per answer; each question stays in its
+own topic. These are modeled estimates, not measured benchmarks.
+
+| Conversation | Input tokens (one thread) | Input tokens (branched) | Tokens saved | Input cost, no caching | Input cost, with caching |
+|---|---|---|---|---|---|
+| 2 topics × 10 questions | 194K | 114K | **41%** | $0.78 → $0.46 | $0.13 → $0.12 |
+| 4 topics × 10 questions | 708K | 228K | **68%** | $2.83 → $0.91 | $0.31 → $0.24 |
+| 5 topics × 20 questions | 4.17M | 970K | **77%** | $16.68 → $3.88 | $1.24 → $0.64 |
+
+- **Output tokens are unchanged:** answers cost the same either way.
+- **Classifier overhead is negligible:** one Claude Haiku 5.5 call per prompt,
+  about $0.004 per 40 questions.
+- **With prompt caching** the dollar savings are smaller (cached history is
+  already cheap), and caches expire after ~5 minutes idle, so real-world savings
+  usually land between the two cost columns.
+- **In Claude Code** (subscription), the same tokens count toward usage limits;
+  savings are proportionally lower there because of its fixed system prompt
+  and tool definitions.
+- **Beyond cost:** each branch sees only its own topic, which avoids
+  cross-topic context pollution and keeps answers focused.
+
 ## Limitations
 
 - Earlier messages in a session can't be removed, so branching only helps from the
