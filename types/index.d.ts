@@ -9,7 +9,7 @@ export type Branch = {
   sessionId?: string
   /** 'here': lives in this session. 'remote': another session holds it. */
   where: 'here' | 'remote'
-  status: 'active' | 'starting' | 'started' | 'failed'
+  status: 'active' | 'starting' | 'started'
   createdAt: number
   turns: Turn[]
 }

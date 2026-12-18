@@ -3,10 +3,10 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Branch, Hit, Pending, Turn } from '../types'
 
-const P = 'topic-branches'
 const PANE = 'topic-branches'
 const MARKER = /\[topic-branches tree=([\w-]+) branch=([\w-]+)\]/
 
+// Refs must be literals in source so `claude plugin validate` can list them.
 const treeId = atom({ plugin: 'topic-branches', key: 'treeId' } as const, null)
 const branches = atom({ plugin: 'topic-branches', key: 'branches' } as const, [], { shape: 'branches-1' })
 const remote = atom({ plugin: 'topic-branches', key: 'remote' } as const, [], { shape: 'branches-1' })
@@ -22,6 +22,7 @@ const uid = () => Math.random().toString(36).slice(2, 10)
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 const slug = (s: string) =>
   s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'branch'
+const branchTitle = (topic: string) => clip(`Branch: ${topic}`, 59)
 
 const USER_ORIGINS = new Set(['composer', 'sdk', 'bridge'])
 
@@ -49,6 +50,10 @@ function merged(own: readonly Branch[], others: readonly Branch[]): Branch[] {
   return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt)
 }
 
+const allBranches = async ($: $T) => merged(await read($, branches), await read($, remote))
+const clearPending = ($: $T) => update($, pending, () => null)
+const openPane = ($: $T) => $.ui.open({ id: PANE, title: 'Topic branches' })
+
 function resultText(r: { content: readonly unknown[] }): string {
   return r.content
     .map(c => (c && typeof c === 'object' && 'text' in c ? String((c as { text: unknown }).text) : ''))
@@ -62,12 +67,7 @@ type Verdict = {
   existingId?: string
 }
 
-async function classify(
-  $: $T,
-  text: string,
-  current: Branch | undefined,
-  all: readonly Branch[],
-): Promise<Verdict | null> {
+async function classify($: $T, text: string, current: Branch | undefined, all: readonly Branch[]): Promise<Verdict | null> {
   const others = all
     .filter(b => b.id !== current?.id)
     .map(b => `- id=${b.id} topic="${b.topic}" keywords=${b.keywords.join(', ')}`)
@@ -127,8 +127,6 @@ Rules:
   }
 }
 
-// A prompt the person chose to keep here: let it through once, unclassified.
-let allowOnce: string | null = null
 // 'auto' branches on its own; 'ask' holds the prompt and offers the choice.
 let mode: 'auto' | 'ask' = 'auto'
 
@@ -137,8 +135,7 @@ async function ownKey($: $T) {
 }
 
 async function persist($: $T) {
-  const tree = await read($, treeId)
-  if (!tree) return
+  if (!(await read($, treeId))) return
   await $.store.set(await ownKey($), await read($, branches))
 }
 
@@ -149,8 +146,7 @@ async function sync($: $T) {
   const keys = (await $.store.keys()).filter(k => k.startsWith(`tb:${tree}:`) && k !== mine)
   const lists = await Promise.all(keys.map(k => $.store.get(k)))
   const others = lists.flatMap(l => (Array.isArray(l) ? (l as Branch[]) : []))
-  const before = JSON.stringify(await read($, remote))
-  if (JSON.stringify(others) !== before) await update($, remote, () => others)
+  if (JSON.stringify(others) !== JSON.stringify(await read($, remote))) await update($, remote, () => others)
 }
 
 async function setBranches($: $T, fn: (list: readonly Branch[]) => Branch[]) {
@@ -158,29 +154,28 @@ async function setBranches($: $T, fn: (list: readonly Branch[]) => Branch[]) {
   await persist($)
 }
 
+/** Rewrites the one branch with this id, leaving the rest as they are. */
+const patchBranch = ($: $T, id: string, fn: (b: Branch) => Branch) =>
+  setBranches($, list => list.map(b => (b.id === id ? fn(b) : b)))
+
 async function addTurn($: $T, branchId: string, prompt: string) {
   const at = await $.clock.now()
-  await setBranches($, list =>
-    list.map(b =>
-      b.id === branchId ? { ...b, turns: [...b.turns, { prompt, answer: '', at }].slice(-100) } : b,
-    ),
-  )
+  await patchBranch($, branchId, b => ({ ...b, turns: [...b.turns, { prompt, answer: '', at }].slice(-100) }))
 }
 
 async function newHereBranch($: $T, topic: string, keywords: string[], parentId?: string, id = uid()) {
-  const b: Branch = {
-    id,
-    topic,
-    keywords,
-    parentId,
-    where: 'here',
-    status: 'active',
-    createdAt: await $.clock.now(),
-    turns: [],
-  }
+  const createdAt = await $.clock.now()
+  const b: Branch = { id, topic, keywords, parentId, where: 'here', status: 'active', createdAt, turns: [] }
   await setBranches($, list => [...list.filter(x => x.id !== id), b])
   await update($, activeId, () => id)
   return b
+}
+
+/** A first prompt with no branch to compare against: classify it and make it a root branch. */
+async function rootBranch($: $T, text: string, fallback: string, id?: string) {
+  const v = await classify($, text, undefined, [])
+  const b = await newHereBranch($, v?.topic ?? fallback, v?.keywords ?? [], undefined, id)
+  await addTurn($, b.id, clip(text, 2000))
 }
 
 async function openSession($: $T, sessionId: string) {
@@ -197,7 +192,7 @@ async function startBranch($: $T, p: Pending): Promise<string | undefined> {
   const parent = await read($, activeId)
   const id = uid()
   const at = await $.clock.now()
-  await update($, pending, () => null)
+  await clearPending($)
   await update($, status, () => `Starting branch “${p.topic}”…`)
   await setBranches($, list => [
     ...list,
@@ -212,28 +207,25 @@ async function startBranch($: $T, p: Pending): Promise<string | undefined> {
       turns: [{ prompt: p.text, answer: '', at }],
     },
   ])
-  const background = branchBackground(p, tree, id)
   let sessionId: string | undefined
   try {
     const r = await $.mcp.call('ccd_session', 'start_session', {
       initiation: 'user_asked',
       context: 'fresh',
-      title: clip(`Branch: ${p.topic}`, 59),
+      title: branchTitle(p.topic),
       name: slug(p.topic),
       prompt: p.text,
-      background,
+      background: branchBackground(p, tree, id),
     })
     const txt = resultText(r)
     if (r.isError) throw new Error(txt)
     sessionId = txt.match(/local_[\w-]+/)?.[0]
   } catch {
-    sessionId = undefined
+    // Fail open: no session id; handled below.
   }
   await update($, status, () => null)
   if (sessionId) {
-    await setBranches($, list =>
-      list.map(b => (b.id === id ? { ...b, sessionId, status: 'started' } : b)),
-    )
+    await patchBranch($, id, b => ({ ...b, sessionId, status: 'started' }))
     return sessionId
   }
   await setBranches($, list => list.filter(b => b.id !== id))
@@ -259,11 +251,10 @@ async function branchOut($: $T, p: Pending) {
   // The mod could not start the session itself: hand the same request to
   // Claude in this session, as the person's press.
   const background = branchBackground(p, await read($, treeId), uid())
-  allowOnce = null
   await $.prompt.submit({
     text:
       `Start a new session for this question with start_session (initiation "user_asked", ` +
-      `context "fresh", title "${clip(`Branch: ${p.topic}`, 59)}"), put my question below in its ` +
+      `context "fresh", title "${branchTitle(p.topic)}"), put my question below in its ` +
       `prompt verbatim, and use this as its background: ${background}\n` +
       `Do not answer it here. Then open it in split view.\n\nMy question:\n${p.text}`,
     consent: 'Branch to new session',
@@ -271,26 +262,25 @@ async function branchOut($: $T, p: Pending) {
 }
 
 async function keepHere($: $T, p: Pending) {
-  await update($, pending, () => null)
+  await clearPending($)
   const parent = await read($, activeId)
   const b = await newHereBranch($, p.topic, p.keywords, parent ?? undefined)
   await addTurn($, b.id, p.text)
-  allowOnce = p.text
+  // Plugin-origin prompts skip classification (not in USER_ORIGINS), so this goes straight through.
   await $.prompt.submit({ text: p.text, asUser: true, consent: 'Keep here' })
 }
 
 async function continueExisting($: $T, p: Pending) {
-  await update($, pending, () => null)
-  const all = merged(await read($, branches), await read($, remote))
-  const target = all.find(b => b.id === p.existingId)
+  await clearPending($)
+  const target = (await allBranches($)).find(b => b.id === p.existingId)
   if (!target?.sessionId) {
     $.ui.toast('That branch has no session to send to; asking here.')
     return keepHere($, p)
   }
   await addTurn($, target.id, p.text).catch(() => undefined)
   try {
-    await $.session.send({ to: { sessionId: target.sessionId }, text: p.text })
-    $.ui.toast(`Sent to branch “${target.topic}”`)
+    const r = await $.session.send({ to: { sessionId: target.sessionId }, text: p.text })
+    $.ui.toast(r.isDelivered ? `Sent to branch “${target.topic}”` : `Could not send to that branch session: ${r.reason}`)
   } catch {
     $.ui.toast('Could not send to that branch session.')
   }
@@ -300,16 +290,9 @@ async function continueExisting($: $T, p: Pending) {
 async function searchTranscripts($: $T, q: string) {
   await update($, query, () => q)
   if (q.trim().length < 2) return update($, hits, () => [])
-  const ids = new Set(
-    merged(await read($, branches), await read($, remote))
-      .map(b => b.sessionId)
-      .filter(Boolean),
-  )
+  const ids = new Set((await allBranches($)).map(b => b.sessionId).filter(Boolean))
   try {
-    const r = await $.mcp.call('ccd_session_mgmt', 'search_session_transcripts', {
-      query: q,
-      limit: 30,
-    })
+    const r = await $.mcp.call('ccd_session_mgmt', 'search_session_transcripts', { query: q, limit: 30 })
     const lines = resultText(r).split('\n').filter(l => l.trim())
     const found: Hit[] = []
     for (const line of lines) {
@@ -326,18 +309,15 @@ export const register: Register = (on, options) => {
   mode = options.mode === 'ask' ? 'ask' : 'auto'
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'branches',
-      description: 'Show the topic-branch map of this conversation',
-    })
+    await $.command.register({ name: 'branches', description: 'Show the topic-branch map of this conversation' })
     if (!(await read($, treeId))) await update($, treeId, () => uid())
     $.clock.every(4000, () => void sync($).catch(() => undefined))
-    void $.ui.open({ id: PANE, title: 'Topic branches' })
+    void openPane($)
     return next(e)
   })
 
   on('command.run', { command: 'branches' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Topic branches' })
+    await openPane($)
     return { text: 'Topic branches pane opened.' }
   })
 
@@ -346,25 +326,19 @@ export const register: Register = (on, options) => {
     const text = e.text.trim()
     if (!text) return next(e)
 
-    // A branch session's first prompt carries the tree it belongs to.
-    const marker = text.match(MARKER)
+    // A branch session's first prompt carries the tree it belongs to. Our own
+    // fallback prompt (branchOut) also holds a marker: it must not adopt it.
+    const marker = e.origin.kind === 'plugin' ? null : text.match(MARKER)
     if (marker) {
       await update($, treeId, () => marker[1])
       const ran = await next(e)
       const question = text.replace(MARKER, '').trim()
-      void (async () => {
-        const v = await classify($, question, undefined, [])
-        const b = await newHereBranch($, v?.topic ?? 'Branch', v?.keywords ?? [], undefined, marker[2])
-        await addTurn($, b.id, clip(question, 2000))
-        await sync($)
-      })().catch(() => undefined)
+      void rootBranch($, question, 'Branch', marker[2])
+        .then(() => sync($))
+        .catch(() => undefined)
       return ran
     }
 
-    if (e.origin.kind === 'plugin' && allowOnce !== null && text === allowOnce.trim()) {
-      allowOnce = null
-      return next(e)
-    }
     if (!USER_ORIGINS.has(e.origin.kind)) return next(e)
 
     const own = await read($, branches)
@@ -375,21 +349,15 @@ export const register: Register = (on, options) => {
     // First message: it names the root branch.
     if (!active) {
       const ran = await next(e)
-      void (async () => {
-        const v = await classify($, text, undefined, [])
-        const b = await newHereBranch($, v?.topic ?? 'Conversation', v?.keywords ?? [])
-        await addTurn($, b.id, clip(text, 2000))
-      })().catch(() => undefined)
+      void rootBranch($, text, 'Conversation').catch(() => undefined)
       return ran
     }
 
     const v = await classify($, text, active, all).catch(() => null)
     if (!v || v.decision === 'same') {
-      if (v && active.turns.length < 2 && v.topic && v.topic !== active.topic) {
+      if (v && active.turns.length < 2 && v.topic !== active.topic) {
         // Early on, let the label settle on what the branch is really about.
-        await setBranches($, list =>
-          list.map(b => (b.id === active.id ? { ...b, keywords: v.keywords.length ? v.keywords : b.keywords } : b)),
-        )
+        await patchBranch($, active.id, b => ({ ...b, topic: v.topic, keywords: v.keywords.length ? v.keywords : b.keywords }))
       }
       await addTurn($, active.id, clip(text, 2000))
       return next(e)
@@ -412,59 +380,49 @@ export const register: Register = (on, options) => {
       existingId: target?.id,
     }
 
-    if (mode === 'auto') {
-      if (target?.sessionId) {
-        await addTurn($, target.id, clip(text, 2000))
-        await $.session.send({ to: { sessionId: target.sessionId }, text })
-        await update($, pending, () => ({ ...held, kind: 'moved' as const, existingId: target.sessionId }))
-        void openSession($, target.sessionId)
-        return { drop: `Sent to its branch “${target.topic}”, which already holds this topic.` }
+    if (mode === 'ask') {
+      await update($, pending, () => held)
+      void openPane($)
+      return {
+        drop: target
+          ? `This continues the “${target.topic}” branch. Choose above the prompt box: continue there, or keep it here.`
+          : `New topic: “${v.topic}” (was “${active.topic}”). Choose above the prompt box: branch it into its own session, or keep it here.`,
       }
-      const sessionId = await startBranch($, held)
-      if (sessionId) {
-        await update($, pending, () => ({ ...held, kind: 'moved' as const, existingId: sessionId }))
-        void openSession($, sessionId)
-        return {
-          drop: `New topic “${held.topic}”: branched into its own session so “${active.topic}” stays out of its context.`,
-        }
-      }
-      // Could not start a session: answer here, under a branch of this session.
-      const b = await newHereBranch($, held.topic, held.keywords, active.id)
-      await addTurn($, b.id, clip(text, 2000))
-      $.ui.toast(`New topic “${held.topic}”: kept in this session (could not start a branch session)`)
-      return next(e)
     }
 
-    await update($, pending, () => ({
-      kind: (target ? 'existing' : 'new') as Pending['kind'],
-      text,
-      topic: target?.topic ?? v.topic,
-      keywords: v.keywords,
-      fromTopic: active.topic,
-      existingId: target?.id,
-    }))
-    void $.ui.open({ id: PANE, title: 'Topic branches' })
-    return {
-      drop: target
-        ? `This continues the “${target.topic}” branch. Choose above the prompt box: continue there, or keep it here.`
-        : `New topic: “${v.topic}” (was “${active.topic}”). Choose above the prompt box: branch it into its own session, or keep it here.`,
+    // Auto: move the prompt to the session that holds (or now starts) its topic.
+    const movedTo = async (sessionId: string, drop: string) => {
+      await update($, pending, () => ({ ...held, kind: 'moved' as const, existingId: sessionId }))
+      void openSession($, sessionId)
+      return { drop }
     }
+    // send resolves { isDelivered: false } rather than throwing; if so, start a fresh branch below.
+    if (target?.sessionId && (await $.session.send({ to: { sessionId: target.sessionId }, text })).isDelivered) {
+      await addTurn($, target.id, clip(text, 2000))
+      return movedTo(target.sessionId, `Sent to its branch “${target.topic}”, which already holds this topic.`)
+    }
+    const sessionId = await startBranch($, held)
+    if (sessionId) {
+      return movedTo(
+        sessionId,
+        `New topic “${held.topic}”: branched into its own session so “${active.topic}” stays out of its context.`,
+      )
+    }
+    // Could not start a session: answer here, under a branch of this session.
+    const b = await newHereBranch($, held.topic, held.keywords, active.id)
+    await addTurn($, b.id, clip(text, 2000))
+    $.ui.toast(`New topic “${held.topic}”: kept in this session (could not start a branch session)`)
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId && e.answer) {
-      const id = await read($, activeId)
-      if (id) {
-        await setBranches($, list =>
-          list.map(b => {
-            if (b.id !== id || !b.turns.length) return b
-            const turns = [...b.turns]
-            const last = turns[turns.length - 1] as Turn
-            if (!last.answer) turns[turns.length - 1] = { ...last, answer: clip(e.answer, 1200) }
-            return { ...b, turns }
-          }),
-        )
-      }
+    const id = !e.agentId && e.answer ? await read($, activeId) : null
+    if (id) {
+      await patchBranch($, id, b => {
+        const last = b.turns.at(-1)
+        if (!last || last.answer) return b
+        return { ...b, turns: [...b.turns.slice(0, -1), { ...last, answer: clip(e.answer, 1200) }] }
+      })
     }
     return next(e)
   })
@@ -485,7 +443,7 @@ export const register: Register = (on, options) => {
           </Text>
           {sid ? <Button key="open" label="Open branch" onPress={() => openSession($, sid)} /> : null}
           <Button key="undo" label="Ask here instead" onPress={() => keepHere($, p)} />
-          <Button key="ok" label="OK" onPress={() => update($, pending, () => null)} />
+          <Button key="ok" label="OK" onPress={() => clearPending($)} />
         </Box>
       )
     }
@@ -503,7 +461,7 @@ export const register: Register = (on, options) => {
             <Button key="existing" label="Continue in that branch" onPress={() => continueExisting($, p)} />
           )}
           <Button key="keep" label="Keep here" onPress={() => keepHere($, p)} />
-          <Button key="dismiss" label="Dismiss" onPress={() => update($, pending, () => null)} />
+          <Button key="dismiss" label="Dismiss" onPress={() => clearPending($)} />
         </Box>
       </Box>
     )
@@ -511,19 +469,19 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text, Input } = $.ui.resolve(e)
-    const own = await read($, branches)
-    const all = merged(own, await read($, remote))
+    const all = await allBranches($)
     const active = await read($, activeId)
-    const q = (await read($, query)).trim().toLowerCase()
+    const typed = await read($, query)
+    const q = typed.trim().toLowerCase()
     const found = await read($, hits)
 
+    const turnMatches = (t: Turn) =>
+      t.prompt.toLowerCase().includes(q) || t.answer.toLowerCase().includes(q)
     const matches = (b: Branch) =>
       !q ||
       b.topic.toLowerCase().includes(q) ||
       b.keywords.some(k => k.toLowerCase().includes(q)) ||
-      b.turns.some(t => t.prompt.toLowerCase().includes(q) || t.answer.toLowerCase().includes(q))
-    const turnMatches = (t: Turn) =>
-      t.prompt.toLowerCase().includes(q) || t.answer.toLowerCase().includes(q)
+      b.turns.some(turnMatches)
 
     const ids = new Set(all.map(b => b.id))
     const children = (pid: string | undefined) =>
@@ -533,25 +491,13 @@ export const register: Register = (on, options) => {
     const walk = (pid: string | undefined, depth: number) => {
       for (const b of children(pid)) {
         const isActive = b.id === active && b.where === 'here'
-        const hit = matches(b)
-        if (hit) {
+        if (matches(b)) {
           const pad = depth ? `${'   '.repeat(depth - 1)}└─ ` : ''
-          const where =
-            b.where === 'here'
-              ? 'this session'
-              : b.status === 'starting'
-                ? 'starting…'
-                : b.status === 'failed'
-                  ? 'handed to Claude'
-                  : 'own session'
+          const where = b.where === 'here' ? 'this session' : b.status === 'starting' ? 'starting…' : 'own session'
           rows.push(
             <Box key={`row-${b.id}`} flexDirection="row">
               <Text dimColor>{pad}</Text>
-              <Button
-                key={`b-${b.id}`}
-                plain
-                onPress={() => (b.sessionId ? openSession($, b.sessionId) : undefined)}
-              >
+              <Button key={`b-${b.id}`} plain onPress={() => (b.sessionId ? openSession($, b.sessionId) : undefined)}>
                 <Text bold={isActive} color={isActive ? 'green' : undefined}>
                   {isActive ? '● ' : '○ '}
                   {b.topic}
@@ -563,14 +509,12 @@ export const register: Register = (on, options) => {
               </Button>
             </Box>,
           )
-          const shown = q ? b.turns.filter(turnMatches) : isActive ? b.turns.slice(-6) : []
+          const shown = q ? b.turns.filter(turnMatches) : isActive ? b.turns : []
           for (const [i, t] of shown.slice(-6).entries()) {
             rows.push(
               <Box key={`t-${b.id}-${i}`} flexDirection="column" marginLeft={depth * 3 + 3}>
                 <Text>Q: {clip(t.prompt.replace(/\s+/g, ' '), 90)}</Text>
-                {t.answer ? (
-                  <Text dimColor>A: {clip(t.answer.replace(/\s+/g, ' '), q ? 220 : 120)}</Text>
-                ) : null}
+                {t.answer ? <Text dimColor>A: {clip(t.answer.replace(/\s+/g, ' '), q ? 220 : 120)}</Text> : null}
               </Box>,
             )
           }
@@ -586,7 +530,7 @@ export const register: Register = (on, options) => {
           key="search"
           placeholder="Search topics, questions, answers…"
           submitLabel="search transcripts"
-          value={await read($, query)}
+          value={typed}
           onInput={v => void update($, query, () => v)}
           onSubmit={v => void searchTranscripts($, v)}
         />
